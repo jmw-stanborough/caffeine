@@ -87,11 +87,7 @@ pub fn parse_ipp_input_tray(raw: &str) -> Option<RawInputTray> {
             "maxcapacity" => tray.max_capacity = val_trimmed.parse::<i64>().ok(),
             "level" => tray.current_level = val_trimmed.parse::<i64>().ok(),
             "status" => tray.status = val_trimmed.parse::<i64>().ok(),
-            "name" => {
-                if !val_trimmed.is_empty() {
-                    tray.name = Some(val_trimmed.to_string());
-                }
-            }
+            "name" if !val_trimmed.is_empty() => tray.name = Some(val_trimmed.to_string()),
             _ => {}
         }
     }
