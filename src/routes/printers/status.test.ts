@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { getEffectivePrinterStatus } from "./status";
+import {
+  getEffectivePrinterStatus,
+  getPrinterIssues,
+  hasOutOfPaper,
+  parseStatusChips,
+} from "./status";
 import { filterPrintersByTags, getPrinterTags, isFailureTag } from "./tags";
 import type { Printer, TonerSupply } from "./types";
 
@@ -112,5 +117,59 @@ describe("disconnected printer badge", () => {
       ["Disconnected"],
     );
     expect(matched).toEqual([samplePrinter]);
+  });
+});
+
+describe("multi-tray out-of-paper handling", () => {
+  it("suppresses Out of Paper when backend reports outOfPaper false despite single-tray status text", () => {
+    const state = {
+      status: "online" as const,
+      toners: [createToner(80)],
+      outOfPaper: false,
+      statusMessage: "Ready; Tray 2 Empty",
+    };
+
+    expect(hasOutOfPaper(state)).toBe(false);
+    expect(getEffectivePrinterStatus(state)).toBe("online");
+    expect(getPrinterTags(samplePrinter, state)).not.toContain("Out of Paper");
+    expect(getPrinterIssues(state)).not.toContain("Out of paper");
+
+    const chips = parseStatusChips("Ready; Tray 2 Empty", false);
+    expect(chips.find((c) => c.label === "Tray 2 Empty")?.className).toBe(
+      "tag-warning",
+    );
+  });
+
+  it("reports Out of Paper as failure when backend reports outOfPaper true", () => {
+    const state = {
+      status: "online" as const,
+      toners: [createToner(80)],
+      outOfPaper: true,
+      statusMessage: "Tray 1 Empty",
+    };
+
+    expect(hasOutOfPaper(state)).toBe(true);
+    expect(getEffectivePrinterStatus(state)).toBe("offline");
+    expect(getPrinterTags(samplePrinter, state)).toContain("Out of Paper");
+    expect(getPrinterIssues(state)).toContain("Out of paper");
+
+    const chips = parseStatusChips("Tray 1 Empty", true);
+    expect(chips.find((c) => c.label === "Tray 1 Empty")?.className).toBe(
+      "tag-failure",
+    );
+  });
+
+  it("falls back to status text when outOfPaper is undefined", () => {
+    const state = {
+      status: "online" as const,
+      toners: [createToner(80)],
+      statusMessage: "Out of Paper",
+    };
+
+    expect(hasOutOfPaper(state)).toBe(true);
+    const chips = parseStatusChips("Out of Paper", undefined);
+    expect(chips.find((c) => c.label === "Out of Paper")?.className).toBe(
+      "tag-failure",
+    );
   });
 });

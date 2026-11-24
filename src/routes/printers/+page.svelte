@@ -295,7 +295,7 @@
               printerState={printerState?.printerState}
               statusMessage={printerState?.statusMessage}
               paperJam={printerState?.paperJam ?? false}
-              outOfPaper={printerState?.outOfPaper ?? false}
+              outOfPaper={printerState?.outOfPaper}
               isColor={printerState?.isColor}
               isDuplex={printerState?.isDuplex}
               onclick={() => openDetailModal(printer)}
@@ -344,7 +344,7 @@
   printerState={detailPrinterState?.printerState}
   statusMessage={detailPrinterState?.statusMessage}
   paperJam={detailPrinterState?.paperJam ?? false}
-  outOfPaper={detailPrinterState?.outOfPaper ?? false}
+  outOfPaper={detailPrinterState?.outOfPaper}
   isColor={detailPrinterState?.isColor}
   isDuplex={detailPrinterState?.isDuplex}
   now={store.now}
