@@ -1,9 +1,11 @@
 pub mod alerts;
 pub mod supplies;
+pub mod trays;
 pub mod vendor;
 
 pub use alerts::*;
 pub use supplies::*;
+pub use trays::*;
 pub use vendor::*;
 
 #[cfg(test)]
@@ -73,6 +75,9 @@ mod tests {
             parse_hr_error_state(&[0x00, 0x04], Some(2), Some(3)),
             (false, false)
         );
+        assert!(has_hr_input_tray_empty(&[0x00, 0x04]));
+        assert!(!has_hr_input_tray_empty(&[0x40, 0x00]));
+        assert!(!has_hr_input_tray_empty(&[0x00]));
 
         assert!(is_paper_jam_text("Paper Jam in Tray 1"));
         assert!(is_paper_jam_text("Jam Rear"));
