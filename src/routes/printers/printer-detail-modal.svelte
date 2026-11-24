@@ -26,7 +26,7 @@
     printerState = undefined,
     statusMessage = undefined,
     paperJam = false,
-    outOfPaper = false,
+    outOfPaper = undefined,
     isColor = undefined,
     isDuplex = undefined,
     now = Date.now(),
@@ -66,7 +66,7 @@
       : "Disconnected",
   );
   let displayModel = $derived(detectedModel || printer?.model);
-  let statusChips = $derived(parseStatusChips(statusMessage));
+  let statusChips = $derived(parseStatusChips(statusMessage, outOfPaper));
 
   let effectiveVisualStatus = $derived(
     getEffectivePrinterStatus({

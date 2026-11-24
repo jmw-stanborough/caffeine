@@ -21,7 +21,7 @@
     printerState = undefined,
     statusMessage = undefined,
     paperJam = false,
-    outOfPaper = false,
+    outOfPaper = undefined,
     isColor = undefined,
     isDuplex = undefined,
     showMake = false,

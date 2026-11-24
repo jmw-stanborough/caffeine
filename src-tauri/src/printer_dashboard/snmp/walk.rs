@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 
 const MAX_SUPPLY_WALK_STEPS: usize = 16;
 const MAX_COLORANT_WALK_STEPS: usize = 8;
-const MAX_ALERT_WALK_STEPS: usize = 8;
+const MAX_ALERT_WALK_STEPS: usize = 16;
 const MAX_MEDIA_PATH_WALK_STEPS: usize = 8;
+const MAX_INPUT_WALK_STEPS: usize = 16;
 
 pub fn format_console_lines(lines: &[String]) -> Option<String> {
     if lines.is_empty() {
@@ -25,6 +26,7 @@ pub async fn poll_general_info(
     session: &SnmpSession<'_>,
     req_id: &mut i32,
     details: &mut PrinterPollDetails,
+    paper_signals: &mut PaperOutSignals,
 ) -> Option<BTreeMap<String, u8>> {
     let mut general_oids: Vec<Vec<u32>> = [
         OID_HR_DEVICE_DESCR,
@@ -146,7 +148,8 @@ pub async fn poll_general_info(
             details.paper_jam = true;
         }
         if is_out_of_paper_text(&joined) {
-            details.out_of_paper = true;
+            paper_signals.device_out_of_paper = true;
+            paper_signals.has_corroborating_signal = true;
         }
         details.status_message = Some(joined);
     }
@@ -155,7 +158,13 @@ pub async fn poll_general_info(
         let (jam, no_paper) =
             parse_hr_error_state(err_bytes, hr_device_status, hr_printer_status);
         details.paper_jam |= jam;
-        details.out_of_paper |= no_paper;
+        if no_paper {
+            paper_signals.device_out_of_paper = true;
+            paper_signals.has_corroborating_signal = true;
+        }
+        if has_hr_input_tray_empty(err_bytes) {
+            paper_signals.has_corroborating_signal = true;
+        }
     }
 
     details.detected_make = hr_device_descr
@@ -397,11 +406,13 @@ pub async fn poll_alerts(
     session: &SnmpSession<'_>,
     req_id: &mut i32,
     details: &mut PrinterPollDetails,
+    paper_signals: &mut PaperOutSignals,
 ) {
     #[derive(Default)]
     struct RawAlert {
         severity: Option<i64>,
         group: Option<i64>,
+        group_index: Option<i64>,
         code: Option<i64>,
         description: Option<String>,
     }
@@ -418,6 +429,7 @@ pub async fn poll_alerts(
             match col {
                 ALERT_COL_SEVERITY => entry.severity = val.as_i64(),
                 ALERT_COL_GROUP => entry.group = val.as_i64(),
+                ALERT_COL_GROUP_INDEX => entry.group_index = val.as_i64(),
                 ALERT_COL_CODE => entry.code = val.as_i64(),
                 ALERT_COL_DESCRIPTION => entry.description = val.as_str().filter(|s| !s.is_empty()),
                 _ => {}
@@ -427,34 +439,86 @@ pub async fn poll_alerts(
     .await;
 
     for (_instance, alert) in alerts_map {
-        if alert.code == Some(ALERT_CODE_JAM) {
+        let is_jam_code = alert.code == Some(ALERT_CODE_JAM);
+        let is_jam_text = alert.description.as_deref().is_some_and(is_paper_jam_text);
+        if is_jam_code || is_jam_text {
             details.paper_jam = true;
         }
-        let is_input_empty_alert = matches!(
-            alert.code,
-            Some(ALERT_CODE_INPUT_MEDIA_EMPTY | ALERT_CODE_INPUT_MANUAL_REQUEST)
-        ) || (alert.group == Some(ALERT_GROUP_INPUT)
-            && alert.code == Some(ALERT_CODE_SUBUNIT_EMPTY)
-            && alert.severity != Some(ALERT_SEVERITY_WARNING));
 
-        if is_input_empty_alert {
-            details.out_of_paper = true;
+        let is_media_empty_code = alert.code == Some(ALERT_CODE_INPUT_MEDIA_EMPTY);
+        let is_manual_request_code = alert.code == Some(ALERT_CODE_INPUT_MANUAL_REQUEST);
+        let is_input_subunit_empty =
+            alert.group == Some(ALERT_GROUP_INPUT) && alert.code == Some(ALERT_CODE_SUBUNIT_EMPTY);
+        let is_empty_text = alert.description.as_deref().is_some_and(is_out_of_paper_text);
+        let tray_idx = (alert.group == Some(ALERT_GROUP_INPUT))
+            .then_some(alert.group_index)
+            .flatten()
+            .filter(|&i| i > 0);
+
+        if is_media_empty_code || is_input_subunit_empty || is_empty_text {
+            paper_signals.has_corroborating_signal = true;
+            if let Some(idx) = tray_idx {
+                paper_signals.empty_alert_tray_indices.insert(idx);
+            }
+            let warning_subunit_only = !is_media_empty_code
+                && !is_empty_text
+                && is_input_subunit_empty
+                && alert.severity == Some(ALERT_SEVERITY_WARNING);
+            if !warning_subunit_only {
+                if tray_idx.is_some() {
+                    paper_signals.alert_out_of_paper = true;
+                } else {
+                    paper_signals.device_out_of_paper = true;
+                }
+            }
         }
-        if let Some(ref desc) = alert.description {
-            let mut matched = false;
-            if is_paper_jam_text(desc) {
-                details.paper_jam = true;
-                matched = true;
-            }
-            if is_out_of_paper_text(desc) {
-                details.out_of_paper = true;
-                matched = true;
-            }
-            if matched && details.status_message.is_none() {
-                details.status_message = Some(desc.clone());
-            }
+
+        if is_manual_request_code {
+            paper_signals.has_corroborating_signal = true;
+            paper_signals.device_out_of_paper = true;
+        }
+
+        if (is_jam_text || is_empty_text)
+            && details.status_message.is_none()
+            && let Some(desc) = alert.description
+        {
+            details.status_message = Some(desc);
         }
     }
+}
+
+pub async fn poll_input_trays(
+    session: &SnmpSession<'_>,
+    req_id: &mut i32,
+) -> Vec<RawInputTray> {
+    let mut trays_map: BTreeMap<Vec<u32>, RawInputTray> = BTreeMap::new();
+    snmp_walk_columns(
+        session,
+        req_id,
+        OID_PRT_INPUT_ENTRY,
+        INPUT_WALK_COLUMNS,
+        MAX_INPUT_WALK_STEPS,
+        |instance_key, col, val| {
+            let entry = trays_map
+                .entry(instance_key.clone())
+                .or_insert_with(|| RawInputTray {
+                    index: instance_key.last().copied().map(i64::from),
+                    ..Default::default()
+                });
+            match col {
+                INPUT_COL_TYPE => entry.input_type = val.as_i64(),
+                INPUT_COL_MAX_CAPACITY => entry.max_capacity = val.as_i64(),
+                INPUT_COL_CURRENT_LEVEL => entry.current_level = val.as_i64(),
+                INPUT_COL_STATUS => entry.status = val.as_i64(),
+                INPUT_COL_NAME => entry.name = val.as_str().filter(|s| !s.is_empty()),
+                INPUT_COL_DESCRIPTION => entry.description = val.as_str().filter(|s| !s.is_empty()),
+                _ => {}
+            }
+        },
+    )
+    .await;
+
+    trays_map.into_values().collect()
 }
 
 pub async fn poll_media_paths(
@@ -580,6 +644,145 @@ mod tests {
 
         assert!(should_replace_supply(&higher_pct, &lower_pct));
         assert!(!should_replace_supply(&lower_pct, &higher_pct));
+    }
+
+    #[tokio::test]
+    async fn test_poll_alerts_and_input_trays_multi_tray_snmp() {
+        use super::super::ber::{
+            PDU_GET_RESPONSE, SNMP_VERSION_2C, SnmpVal, decode_oid, decode_signed_int,
+            encode_integer, encode_oid, encode_tlv, parse_ber_tlv,
+        };
+        use std::ops::Bound;
+        use tokio::net::UdpSocket;
+
+        const ASN1_OCTET_STRING: u8 = 0x04;
+        const ASN1_NULL: u8 = 0x05;
+        const ASN1_SEQUENCE: u8 = 0x30;
+
+        let mut mib: BTreeMap<Vec<u32>, SnmpVal> = BTreeMap::new();
+
+        // prtInputTable entries: Tray 1 has 250 sheets, Tray 2 is empty.
+        let mut insert_input = |idx: u32, kind: i64, max: i64, level: i64, st: i64, name: &str| {
+            let mut add = |col: u32, val: SnmpVal| {
+                let mut oid = OID_PRT_INPUT_ENTRY.to_vec();
+                oid.extend([col, 1, idx]);
+                mib.insert(oid, val);
+            };
+            add(INPUT_COL_TYPE, SnmpVal::Int(kind));
+            add(INPUT_COL_MAX_CAPACITY, SnmpVal::Int(max));
+            add(INPUT_COL_CURRENT_LEVEL, SnmpVal::Int(level));
+            add(INPUT_COL_STATUS, SnmpVal::Int(st));
+            add(INPUT_COL_NAME, SnmpVal::Bytes(name.as_bytes().to_vec()));
+            add(INPUT_COL_DESCRIPTION, SnmpVal::Bytes(name.as_bytes().to_vec()));
+        };
+        insert_input(1, INPUT_TYPE_SHEET_FEED_AUTO_REMOVABLE, 500, 250, 0, "Tray 1");
+        insert_input(2, INPUT_TYPE_SHEET_FEED_AUTO_REMOVABLE, 500, 0, 16, "Tray 2");
+
+        // prtAlertTable entry 1: Tray 2 empty (group = 8, group_index = 2, code = 808).
+        let mut add_alert = |col: u32, val: SnmpVal| {
+            let mut oid = OID_PRT_ALERT_ENTRY.to_vec();
+            oid.extend([col, 1, 1]);
+            mib.insert(oid, val);
+        };
+        add_alert(ALERT_COL_SEVERITY, SnmpVal::Int(3));
+        add_alert(ALERT_COL_GROUP, SnmpVal::Int(ALERT_GROUP_INPUT));
+        add_alert(ALERT_COL_GROUP_INDEX, SnmpVal::Int(2));
+        add_alert(ALERT_COL_CODE, SnmpVal::Int(ALERT_CODE_INPUT_MEDIA_EMPTY));
+        add_alert(ALERT_COL_DESCRIPTION, SnmpVal::Bytes(b"Tray 2 Empty".to_vec()));
+
+        let agent = UdpSocket::bind("127.0.0.1:0").await.expect("bind mock agent");
+        let agent_addr = agent.local_addr().expect("agent local addr");
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = agent.recv_from(&mut buf).await {
+                let pkt = &buf[..n];
+                let mut pos = 0;
+                let (_, seq_start, _) = parse_ber_tlv(pkt, &mut pos).unwrap();
+                let mut inner = seq_start;
+                let _ = parse_ber_tlv(pkt, &mut inner).unwrap();
+                let _ = parse_ber_tlv(pkt, &mut inner).unwrap();
+                let (_, pdu_start, _) = parse_ber_tlv(pkt, &mut inner).unwrap();
+                let mut pdu_pos = pdu_start;
+                let (_, id_start, id_len) = parse_ber_tlv(pkt, &mut pdu_pos).unwrap();
+                let req_id = decode_signed_int(&pkt[id_start..id_start + id_len]) as i32;
+                let _ = parse_ber_tlv(pkt, &mut pdu_pos).unwrap();
+                let _ = parse_ber_tlv(pkt, &mut pdu_pos).unwrap();
+                let (_, vbl_start, vbl_len) = parse_ber_tlv(pkt, &mut pdu_pos).unwrap();
+
+                let mut vbl_pos = vbl_start;
+                let vbl_end = vbl_start + vbl_len;
+                let mut resp_vbs = Vec::new();
+                while vbl_pos < vbl_end {
+                    let (_, vb_start, _) = parse_ber_tlv(pkt, &mut vbl_pos).unwrap();
+                    let mut vb_pos = vb_start;
+                    let (_, oid_start, oid_len) = parse_ber_tlv(pkt, &mut vb_pos).unwrap();
+                    let req_oid = decode_oid(&pkt[oid_start..oid_start + oid_len]);
+
+                    if let Some((next_oid, val)) = mib
+                        .range((Bound::Excluded(req_oid.clone()), Bound::Unbounded))
+                        .next()
+                    {
+                        let mut vb = encode_oid(next_oid);
+                        match val {
+                            SnmpVal::Int(i) => vb.extend(encode_integer(*i as i32)),
+                            SnmpVal::Bytes(b) => vb.extend(encode_tlv(ASN1_OCTET_STRING, b)),
+                        }
+                        resp_vbs.extend(encode_tlv(ASN1_SEQUENCE, &vb));
+                    } else {
+                        let mut vb = encode_oid(&req_oid);
+                        vb.extend_from_slice(&[ASN1_NULL, 0x00]);
+                        resp_vbs.extend(encode_tlv(ASN1_SEQUENCE, &vb));
+                    }
+                }
+
+                let mut pdu_inner = Vec::new();
+                pdu_inner.extend(encode_integer(req_id));
+                pdu_inner.extend(encode_integer(0));
+                pdu_inner.extend(encode_integer(0));
+                pdu_inner.extend(encode_tlv(ASN1_SEQUENCE, &resp_vbs));
+
+                let mut msg_inner = Vec::new();
+                msg_inner.extend(encode_integer(SNMP_VERSION_2C));
+                msg_inner.extend(encode_tlv(ASN1_OCTET_STRING, b"public"));
+                msg_inner.extend(encode_tlv(PDU_GET_RESPONSE, &pdu_inner));
+
+                let resp = encode_tlv(ASN1_SEQUENCE, &msg_inner);
+                let _ = agent.send_to(&resp, peer).await;
+            }
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        client.connect(agent_addr).await.expect("connect client");
+        let session = SnmpSession {
+            sock: &client,
+            version: SNMP_VERSION_2C,
+            community: "public",
+        };
+        let mut req_id = 100;
+        let mut details = PrinterPollDetails::default();
+        let mut paper_signals = PaperOutSignals::default();
+
+        poll_alerts(&session, &mut req_id, &mut details, &mut paper_signals).await;
+        let trays = poll_input_trays(&session, &mut req_id).await;
+        server_task.abort();
+
+        assert!(paper_signals.alert_out_of_paper);
+        assert!(paper_signals.empty_alert_tray_indices.contains(&2));
+        assert_eq!(details.status_message.as_deref(), Some("Tray 2 Empty"));
+        assert_eq!(trays.len(), 2);
+        assert_eq!(trays[0].index, Some(1));
+        assert_eq!(trays[0].current_level, Some(250));
+        assert_eq!(trays[1].index, Some(2));
+        assert_eq!(trays[1].current_level, Some(0));
+
+        assert_eq!(
+            resolve_out_of_paper(&trays, &paper_signals),
+            PaperOutResolution {
+                out_of_paper: false,
+                tray_paper_evidence: Some(false),
+            }
+        );
     }
 }
 

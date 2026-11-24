@@ -1,8 +1,9 @@
 use super::PrinterPollDetails;
 use super::parsers::{
-    DEFAULT_MAX_CAPACITY, HR_PRINTER_STATUS_PRINTING, SUPPLY_LEVEL_UNKNOWN, compute_percent,
-    extract_printer_make, infer_supply_color, is_out_of_paper_text, is_paper_jam_text,
-    is_primary_toner_or_ink,
+    DEFAULT_MAX_CAPACITY, HR_PRINTER_STATUS_PRINTING, PaperOutSignals, RawInputTray,
+    SUPPLY_LEVEL_UNKNOWN, compute_percent, extract_printer_make, infer_supply_color,
+    is_out_of_paper_text, is_paper_jam_text, is_primary_toner_or_ink, parse_ipp_input_tray,
+    resolve_out_of_paper,
 };
 use crate::printer_dashboard::types::TonerSupply;
 use std::time::Duration;
@@ -12,6 +13,7 @@ use tokio::time::timeout;
 
 const IPP_TIMEOUT: Duration = Duration::from_millis(1200);
 const DEFAULT_IPP_PORT: u16 = 631;
+const IPP_PRINTER_STATE_STOPPED: i32 = 5;
 
 const IPP_HEADER_GET_PRINTER_ATTRIBUTES: [u8; 8] = [0x02, 0x00, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x01];
 const IPP_TAG_OPERATION_ATTRIBUTES: u8 = 0x01;
@@ -63,6 +65,7 @@ fn build_ipp_get_attributes_request(host: &str) -> Vec<u8> {
         "printer-state",
         "printer-state-reasons",
         "printer-state-message",
+        "printer-input-tray",
         "printer-impressions-completed",
         "color-supported",
         "print-color-mode-supported",
@@ -103,6 +106,10 @@ fn parse_ipp_response(data: &[u8]) -> Option<PrinterPollDetails> {
     let mut has_ipp_mono_mode = false;
     let mut has_ipp_duplex = false;
     let mut has_ipp_simplex = false;
+    let mut ipp_printer_state: Option<i32> = None;
+    let mut ipp_has_warning_empty_reason = false;
+    let mut input_trays: Vec<RawInputTray> = Vec::new();
+    let mut paper_signals = PaperOutSignals::default();
     let mut details = PrinterPollDetails::default();
 
     while pos < ipp_bytes.len() {
@@ -192,6 +199,7 @@ fn parse_ipp_response(data: &[u8]) -> Option<PrinterPollDetails> {
                     val_bytes[2],
                     val_bytes[3],
                 ]);
+                ipp_printer_state = Some(st);
                 let state_str = if i64::from(st) == HR_PRINTER_STATUS_PRINTING {
                     "Printing"
                 } else {
@@ -209,7 +217,12 @@ fn parse_ipp_response(data: &[u8]) -> Option<PrinterPollDetails> {
                         || reason.contains("media-needed")
                         || reason.contains("input-tray-empty")
                     {
-                        details.out_of_paper = true;
+                        paper_signals.has_corroborating_signal = true;
+                        if reason.ends_with("-warning") {
+                            ipp_has_warning_empty_reason = true;
+                        } else {
+                            paper_signals.device_out_of_paper = true;
+                        }
                     }
                 }
             }
@@ -220,9 +233,16 @@ fn parse_ipp_response(data: &[u8]) -> Option<PrinterPollDetails> {
                         details.paper_jam = true;
                     }
                     if is_out_of_paper_text(&s) {
-                        details.out_of_paper = true;
+                        paper_signals.device_out_of_paper = true;
+                        paper_signals.has_corroborating_signal = true;
                     }
                     details.status_message = Some(s);
+                }
+            }
+            "printer-input-tray" => {
+                let s = String::from_utf8_lossy(val_bytes);
+                if let Some(tray) = parse_ipp_input_tray(&s) {
+                    input_trays.push(tray);
                 }
             }
             "printer-impressions-completed" if val_len == IPP_INT32_VALUE_LEN => {
@@ -330,12 +350,21 @@ fn parse_ipp_response(data: &[u8]) -> Option<PrinterPollDetails> {
         details.is_duplex = Some(false);
     }
 
+    if ipp_has_warning_empty_reason && ipp_printer_state == Some(IPP_PRINTER_STATE_STOPPED) {
+        paper_signals.device_out_of_paper = true;
+    }
+
+    let paper_resolution = resolve_out_of_paper(&input_trays, &paper_signals);
+    details.out_of_paper = paper_resolution.out_of_paper;
+    details.tray_paper_evidence = paper_resolution.tray_paper_evidence;
+
     if details.toners.is_empty()
         && details.detected_make.is_none()
         && details.detected_model.is_none()
         && details.printer_state.is_none()
         && !details.paper_jam
         && !details.out_of_paper
+        && details.tray_paper_evidence.is_none()
         && details.is_color.is_none()
         && details.is_duplex.is_none()
     {
@@ -488,5 +517,89 @@ mod tests {
         let s = String::from_utf8_lossy(&resp);
         assert!(s.ends_with("hello"));
         assert!(!s.contains("extra"));
+    }
+
+    #[test]
+    fn test_parse_ipp_printer_input_tray_partial_vs_all_empty() {
+        let partial_attrs: Vec<(u8, &str, &[u8])> = vec![
+            (0x23, "printer-state", &[0x00, 0x00, 0x00, 0x03]), // idle (3)
+            (0x44, "printer-state-reasons", b"media-empty-warning"),
+            (
+                0x30,
+                "printer-input-tray",
+                b"type=sheetFeedAutoRemovableTray;maxcapacity=500;level=0;status=16;name=Tray 1;index=1;",
+            ),
+            (
+                0x30,
+                "",
+                b"type=sheetFeedAutoRemovableTray;maxcapacity=500;level=400;status=0;name=Tray 2;index=2;",
+            ),
+        ];
+        let partial_pkt = build_test_ipp_packet(&partial_attrs);
+        let partial = parse_ipp_response(&partial_pkt).expect("valid partial response");
+        assert!(!partial.out_of_paper);
+        assert_eq!(partial.tray_paper_evidence, Some(false));
+
+        let all_empty_attrs: Vec<(u8, &str, &[u8])> = vec![
+            (0x23, "printer-state", &[0x00, 0x00, 0x00, 0x05]), // stopped (5)
+            (0x44, "printer-state-reasons", b"media-empty-error"),
+            (
+                0x30,
+                "printer-input-tray",
+                b"type=sheetFeedAutoRemovableTray;maxcapacity=500;level=0;status=16;name=Tray 1;index=1;",
+            ),
+            (
+                0x30,
+                "",
+                b"type=sheetFeedAutoRemovableTray;maxcapacity=500;level=0;status=16;name=Tray 2;index=2;",
+            ),
+        ];
+        let all_empty_pkt = build_test_ipp_packet(&all_empty_attrs);
+        let all_empty = parse_ipp_response(&all_empty_pkt).expect("valid all empty response");
+        assert!(all_empty.out_of_paper);
+        assert_eq!(all_empty.tray_paper_evidence, Some(true));
+    }
+
+    #[test]
+    fn test_parse_ipp_warning_reason_requires_stopped_state_without_trays() {
+        let warning_idle = build_test_ipp_packet(&[
+            (0x23, "printer-state", &[0x00, 0x00, 0x00, 0x03]),
+            (0x44, "printer-state-reasons", b"media-empty-warning"),
+        ]);
+        let parsed_idle = parse_ipp_response(&warning_idle).expect("valid idle warning");
+        assert!(!parsed_idle.out_of_paper);
+        assert_eq!(parsed_idle.tray_paper_evidence, None);
+
+        let warning_stopped = build_test_ipp_packet(&[
+            (0x23, "printer-state", &[0x00, 0x00, 0x00, 0x05]),
+            (0x44, "printer-state-reasons", b"media-empty-warning"),
+        ]);
+        let parsed_stopped = parse_ipp_response(&warning_stopped).expect("valid stopped warning");
+        assert!(parsed_stopped.out_of_paper);
+        assert_eq!(parsed_stopped.tray_paper_evidence, None);
+
+        let fatal_reason = build_test_ipp_packet(&[
+            (0x23, "printer-state", &[0x00, 0x00, 0x00, 0x03]),
+            (0x44, "printer-state-reasons", b"media-empty"),
+        ]);
+        let parsed_fatal = parse_ipp_response(&fatal_reason).expect("valid fatal reason");
+        assert!(parsed_fatal.out_of_paper);
+
+        let multi_tray_only = build_test_ipp_packet(&[
+            (
+                0x30,
+                "printer-input-tray",
+                b"type=sheetFeedAutoRemovableTray;maxcapacity=250;level=100;status=0;name=Tray 1;index=1;",
+            ),
+            (
+                0x30,
+                "",
+                b"type=sheetFeedAutoRemovableTray;maxcapacity=250;level=0;status=16;name=Tray 2;index=2;",
+            ),
+        ]);
+        let parsed_multi_tray_only =
+            parse_ipp_response(&multi_tray_only).expect("valid multi-tray-only response");
+        assert!(!parsed_multi_tray_only.out_of_paper);
+        assert_eq!(parsed_multi_tray_only.tray_paper_evidence, Some(false));
     }
 }

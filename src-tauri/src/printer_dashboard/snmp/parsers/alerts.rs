@@ -87,3 +87,9 @@ pub fn parse_hr_error_state(
 
     (paper_jam, out_of_paper)
 }
+
+pub fn has_hr_input_tray_empty(bytes: &[u8]) -> bool {
+    bytes
+        .get(1)
+        .is_some_and(|&b1| (b1 & HR_ERROR_INPUT_TRAY_EMPTY_MASK) != 0)
+}

@@ -71,7 +71,7 @@ export class PrinterStore extends MonitorStore<
           printerState: printer_state ?? previousState?.printerState,
           statusMessage: status_message,
           paperJam: paper_jam ?? false,
-          outOfPaper: out_of_paper ?? false,
+          outOfPaper: out_of_paper,
           isColor: is_color ?? previousState?.isColor,
           isDuplex: is_duplex ?? previousState?.isDuplex,
         };

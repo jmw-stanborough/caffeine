@@ -112,8 +112,10 @@ export function hasOutOfPaper(
   state?: Pick<PrinterState, "outOfPaper" | "printerState" | "statusMessage">,
 ): boolean {
   if (!state) return false;
+  if (state.outOfPaper !== undefined) {
+    return state.outOfPaper;
+  }
   return (
-    Boolean(state.outOfPaper) ||
     isOutOfPaperText(state.printerState) ||
     isOutOfPaperText(state.statusMessage)
   );
@@ -143,7 +145,10 @@ export interface StatusChip {
   className: string;
 }
 
-export function parseStatusChips(statusMessage?: string): StatusChip[] {
+export function parseStatusChips(
+  statusMessage?: string,
+  outOfPaper?: boolean,
+): StatusChip[] {
   if (!statusMessage) return [];
   const withoutPrefix = statusMessage.trim().replace(/^status:\s*/i, "");
   if (!withoutPrefix) return [];
@@ -163,8 +168,10 @@ export function parseStatusChips(statusMessage?: string): StatusChip[] {
     seen.add(lower);
 
     let className = "tag-status";
-    if (isPaperJamText(label) || isOutOfPaperText(label)) {
+    if (isPaperJamText(label)) {
       className = "tag-failure";
+    } else if (isOutOfPaperText(label)) {
+      className = outOfPaper === false ? "tag-warning" : "tag-failure";
     } else if (
       lower.includes("error") ||
       lower.includes("offline") ||

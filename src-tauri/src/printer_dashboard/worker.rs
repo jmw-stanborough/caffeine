@@ -74,7 +74,8 @@ impl PrinterTracker {
             || new_details.printer_state.is_some()
             || new_details.page_count.is_some()
             || new_details.paper_jam
-            || new_details.out_of_paper;
+            || new_details.out_of_paper
+            || new_details.tray_paper_evidence.is_some();
 
         if new_details.detected_make.is_some() {
             self.cached_details.detected_make = new_details.detected_make;
@@ -104,6 +105,7 @@ impl PrinterTracker {
             self.cached_details.status_message = new_details.status_message;
             self.cached_details.paper_jam = new_details.paper_jam;
             self.cached_details.out_of_paper = new_details.out_of_paper;
+            self.cached_details.tray_paper_evidence = new_details.tray_paper_evidence;
         }
         self.last_snmp_poll = Some(Instant::now());
     }
