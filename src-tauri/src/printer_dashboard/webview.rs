@@ -28,6 +28,77 @@ fn normalize_printer_url(raw: &str) -> Result<url::Url, String> {
     url::Url::parse(&with_scheme).map_err(|e| format!("Invalid URL '{with_scheme}': {e}"))
 }
 
+fn resolve_main_window_additional_browser_args(
+    windows: &[tauri::utils::config::WindowConfig],
+) -> Option<String> {
+    windows
+        .iter()
+        .find(|w| w.label == MAIN_WINDOW_LABEL)
+        .or_else(|| windows.first())
+        .and_then(|w| w.additional_browser_args.clone())
+}
+
+fn main_window_additional_browser_args(app: &AppHandle) -> Option<String> {
+    resolve_main_window_additional_browser_args(&app.config().app.windows)
+}
+
+#[cfg(target_os = "windows")]
+mod win32_cleanup {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GetWindow, GW_CHILD, GW_HWNDNEXT,
+    };
+
+    pub fn snapshot_direct_children(window: &tauri::Window) -> Vec<isize> {
+        let Ok(parent) = window.hwnd() else {
+            return Vec::new();
+        };
+        list_direct_children(HWND(parent.0))
+    }
+
+    pub fn destroy_leaked_children(
+        app: &tauri::AppHandle,
+        window: &tauri::Window,
+        before: &[isize],
+    ) {
+        let Ok(parent) = window.hwnd() else {
+            return;
+        };
+        let leaked: Vec<isize> = list_direct_children(HWND(parent.0))
+            .into_iter()
+            .filter(|hwnd| !before.contains(hwnd))
+            .collect();
+        if leaked.is_empty() {
+            return;
+        }
+        // DestroyWindow must run on the UI thread that created wry's orphaned container HWND.
+        if let Err(err) = app.run_on_main_thread(move || {
+            for raw in leaked {
+                let hwnd = HWND(raw as *mut c_void);
+                if let Err(err) = unsafe { DestroyWindow(hwnd) } {
+                    eprintln!("Failed to destroy leaked child webview container HWND: {err}");
+                }
+            }
+        }) {
+            eprintln!("Failed to schedule leaked child webview cleanup: {err}");
+        }
+    }
+
+    fn list_direct_children(parent: HWND) -> Vec<isize> {
+        let mut children = Vec::new();
+        let mut current = unsafe { GetWindow(parent, GW_CHILD) }.ok();
+        while let Some(hwnd) = current {
+            if hwnd.0.is_null() {
+                break;
+            }
+            children.push(hwnd.0 as isize);
+            current = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+        }
+        children
+    }
+}
+
 fn restore_main_window_focus(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_window(MAIN_WINDOW_LABEL) {
         window
@@ -92,15 +163,28 @@ pub async fn open_printer_webview(
     let w = width.max(MIN_INITIAL_WEBVIEW_DIMENSION);
     let h = height.max(MIN_INITIAL_WEBVIEW_DIMENSION);
 
-    let builder = WebviewBuilder::new(CHILD_WEBVIEW_LABEL, WebviewUrl::External(parsed_url));
+    // WebView2 rejects sharing the default user data folder across differing browser args with 0x8007139F.
+    let mut builder = WebviewBuilder::new(CHILD_WEBVIEW_LABEL, WebviewUrl::External(parsed_url));
+    if let Some(args) = main_window_additional_browser_args(&app) {
+        builder = builder.additional_browser_args(&args);
+    }
 
-    let webview = window
-        .add_child(
-            builder,
-            LogicalPosition::new(x, y),
-            LogicalSize::new(w, h),
-        )
-        .map_err(|e| format!("Failed to create child webview: {e}"))?;
+    #[cfg(target_os = "windows")]
+    let children_before = win32_cleanup::snapshot_direct_children(&window);
+
+    let webview = match window.add_child(
+        builder,
+        LogicalPosition::new(x, y),
+        LogicalSize::new(w, h),
+    ) {
+        Ok(webview) => webview,
+        Err(e) => {
+            #[cfg(target_os = "windows")]
+            win32_cleanup::destroy_leaked_children(&app, &window, &children_before);
+            let _ = restore_main_window_focus(&app);
+            return Err(format!("Failed to create child webview: {e}"));
+        }
+    };
 
     if WEBVIEW_GENERATION.load(Ordering::SeqCst) != current_gen {
         teardown_child_webview(&app, true).await?;
@@ -195,5 +279,37 @@ mod tests {
     fn test_normalize_printer_url_trims_input() {
         let parsed = normalize_printer_url("  http://printer.local/  ").unwrap();
         assert_eq!(parsed.as_str(), "http://printer.local/");
+    }
+
+    #[test]
+    fn test_resolve_main_window_additional_browser_args_prefers_main_label() {
+        let secondary = tauri::utils::config::WindowConfig {
+            label: "secondary".to_string(),
+            additional_browser_args: Some("--secondary-arg".to_string()),
+            ..Default::default()
+        };
+        let main = tauri::utils::config::WindowConfig {
+            label: MAIN_WINDOW_LABEL.to_string(),
+            additional_browser_args: Some("--autoplay-policy=no-user-gesture-required".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_main_window_additional_browser_args(&[secondary, main]).as_deref(),
+            Some("--autoplay-policy=no-user-gesture-required")
+        );
+    }
+
+    #[test]
+    fn test_resolve_main_window_additional_browser_args_falls_back_to_first() {
+        let first = tauri::utils::config::WindowConfig {
+            label: "primary".to_string(),
+            additional_browser_args: Some("--custom-arg".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_main_window_additional_browser_args(&[first]).as_deref(),
+            Some("--custom-arg")
+        );
+        assert_eq!(resolve_main_window_additional_browser_args(&[]), None);
     }
 }
